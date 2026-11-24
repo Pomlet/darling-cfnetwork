@@ -11,12 +11,14 @@
 #include <CFNetwork/CFSocketStream.h>
 #include <CFNetwork/CFHTTPMessage.h>
 #include <CFNetwork/CFHTTPStream.h>
+#include <CFNetwork/CFSocketStream.h>
 #include <CFNetwork/CFProxySupport.h>
 #include <CFNetwork/CFCachedURLResponse.h>
 #include <CFNetwork/CFURLCache.h>
 #include "CFURLResponse.h"
 #include <CFNetwork/CFNetworkErrors.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <libkern/OSAtomic.h>
 #include <CoreFoundation/CFBase.h>
 #include <CoreFoundation/CFNumber.h>
@@ -70,6 +72,8 @@ static int standardizePath(UniChar *base, int baseLength, const UniChar *redirec
 static void setProxy(CFReadStreamRef stream);
 static void unscheduleFromRunLoops(struct _CFURLConnection *connection);
 static void broadcastConnectionState(struct _CFURLConnection *connection, Boolean invalidateConnection);
+static void connectionDecodeFailed(struct _CFURLConnection *connection);
+static void connectionFailed(struct _CFURLConnection *connection, CFErrorRef error);
 
 extern void *_objc_autoreleasePoolPush(void);
 extern void _objc_autoreleasePoolPop(void *);
@@ -147,15 +151,19 @@ struct _CFURLConnection {
     Boolean valid;
     Boolean streamValid;
     Boolean finished;
+    Boolean cancelled;
 
     CFHTTPMessageRef message;
     CFURLRequestRef request;
+    CFDictionaryRef sslSettings;
+    Boolean followsRedirects;
     CFIndex redirectCycleCount;
     CFReadStreamRef stream;
     CFReadStreamRef replacementStream;
     CFURLResponseRef response;
     CFErrorRef error;
     ContentEncoding contentEncoding;
+    Boolean decoderFinished;
 
     CachingState cachingState;
     CFMutableArrayRef cachedDataArray;
@@ -178,6 +186,8 @@ static void queueConnectionEvent(struct _CFURLConnection *connection,
 
 static void __CFURLConnectionDeallocate(CFTypeRef cf) {
     struct _CFURLConnection *connection = (struct _CFURLConnection *)cf;
+    if (connection->sslSettings)
+        CFRelease(connection->sslSettings);
     if (connection->context.info != NULL) {
         connection->context.release(connection->context.info);
         connection->context.info = NULL;
@@ -324,7 +334,26 @@ static Boolean noopCredentialStorage(const void *info) {
 }
 
 static void openConnection(struct _CFURLConnection * connection) {
+    OSSpinLockLock(&queue_lock);
+    Boolean cancelled = connection->cancelled;
+    OSSpinLockUnlock(&queue_lock);
+    if (cancelled) {
+        return;
+    }
     if (replayCached(connection)) {
+        return;
+    }
+    CFStringRef scheme = CFURLCopyScheme(CFURLRequestGetURL(connection->request));
+    Boolean secure = scheme && CFStringCompare(scheme, CFSTR("https"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    if (scheme)
+        CFRelease(scheme);
+    // Apply the session's bounds before opening each HTTPS stream, including
+    // streams created by a redirect. Certificate validation remains enabled.
+    if (secure && connection->sslSettings &&
+        !CFReadStreamSetProperty(connection->stream, kCFStreamPropertySSLSettings, connection->sslSettings)) {
+        CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorSecureConnectionFailed, NULL);
+        connectionFailed(connection, error);
+        CFRelease(error);
         return;
     }
     CFDictionaryRef cookiesHeaderFields = NULL;
@@ -342,8 +371,14 @@ static void openConnection(struct _CFURLConnection * connection) {
         CFRelease(cookiesHeaderFields);
     }
 
+    OSSpinLockLock(&queue_lock);
+    if (connection->cancelled) {
+        OSSpinLockUnlock(&queue_lock);
+        return;
+    }
     connection->streamValid = true;
     connection->valid = true;
+    OSSpinLockUnlock(&queue_lock);
     connection->lastScheduleTime = CFAbsoluteTimeGetCurrent();
     CFReadStreamScheduleWithRunLoop(connection->stream, CFRunLoopGetCurrent(), kCFRunLoopCommonModes);
     CFReadStreamOpen(connection->stream);
@@ -365,23 +400,22 @@ static void queueConnectionEvent(struct _CFURLConnection *connection,
                                  ConnectionEventType type, CFTypeRef payload) {
     assert(!connection->finished);
 
-    OSSpinLockLock(&connection->eventsLock);
-    if (!connection->events) {
-        connection->events = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
-    }
-    ConnectionEvent *event = connectionEventAllocate(type, payload);
-    CFArrayAppendValue(connection->events, event);
-    CFRelease(event);
-    OSSpinLockUnlock(&connection->eventsLock);
-
-    CFRunLoopSourceSignal(connection->source);
-    CFRunLoopWakeUp(connection->runLoop);
+    Boolean decodeFailed = false;
 
     switch (type) {
         case kConnectionEventGotResponse: {
             assert(!connection->response);
             connection->response = (CFURLResponseRef)CFRetain(payload);
             connection->contentEncoding = parseContentEncoding(connection->response);
+            if (connection->contentEncoding == kContentEncodingGZIP ||
+                connection->contentEncoding == kContentEncodingDeflate) {
+                int bits = MAX_WBITS + (connection->contentEncoding == kContentEncodingGZIP ? 16 : 0);
+                if (inflateReset2(connection->zStream, bits) != Z_OK) {
+                    decodeFailed = true;
+                    break;
+                }
+                connection->decoderFinished = false;
+            }
             startCaching(connection);
             break;
         }
@@ -398,7 +432,27 @@ static void queueConnectionEvent(struct _CFURLConnection *connection,
 
     if (type & kConnectionEventFinishedBit) {
         connection->finished = true;
+    }
+
+    // Consumers may already be draining the source, so publish state before
+    // making the event visible, not merely before waking the run loop.
+    OSSpinLockLock(&connection->eventsLock);
+    if (!connection->events) {
+        connection->events = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+    }
+    ConnectionEvent *event = connectionEventAllocate(type, payload);
+    CFArrayAppendValue(connection->events, event);
+    CFRelease(event);
+    OSSpinLockUnlock(&connection->eventsLock);
+
+    if (type & kConnectionEventFinishedBit) {
         broadcastConnectionState(connection, true);
+    }
+    CFRunLoopSourceSignal(connection->source);
+    CFRunLoopWakeUp(connection->runLoop);
+
+    if (decodeFailed) {
+        connectionDecodeFailed(connection);
     }
 }
 
@@ -417,12 +471,30 @@ static void connectionGotResponse(struct _CFURLConnection * connection, CFURLRes
     queueConnectionEvent(connection, kConnectionEventGotResponse, response);
 }
 
-static void connectionFinished(struct _CFURLConnection *connection) {
-    queueConnectionEvent(connection, kConnectionEventFinished, NULL);
-}
-
 static void connectionFailed(struct _CFURLConnection *connection, CFErrorRef error) {
     queueConnectionEvent(connection, kConnectionEventFailed, error);
+}
+
+static void connectionDecodeFailed(struct _CFURLConnection *connection) {
+    CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorCannotDecodeRawData, NULL);
+    connectionFailed(connection, error);
+    CFRelease(error);
+}
+
+static void connectionFinished(struct _CFURLConnection *connection) {
+    if (connection->finished) {
+        return;
+    }
+
+    // A response with no body (for example HEAD) has no stream to finish.
+    if ((connection->contentEncoding == kContentEncodingGZIP ||
+         connection->contentEncoding == kContentEncodingDeflate) &&
+        connection->zStream->total_in != 0 && !connection->decoderFinished) {
+        connectionDecodeFailed(connection);
+        return;
+    }
+
+    queueConnectionEvent(connection, kConnectionEventFinished, NULL);
 }
 
 static void connectionGotData(struct _CFURLConnection *connection, CFDataRef data) {
@@ -430,62 +502,66 @@ static void connectionGotData(struct _CFURLConnection *connection, CFDataRef dat
 }
 
 static void connectionDecodeData(struct _CFURLConnection *connection, CFDataRef data) {
-    if (connection->contentEncoding != kContentEncodingGZIP &&
-        connection->contentEncoding != kContentEncodingDeflate)
-    {
-        CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorCannotDecodeRawData, nil);
-        connectionFailed(connection, error);
-        CFRelease(error);
+    if (connection->finished) {
         return;
     }
 
-    int status = Z_OK;
+    if (connection->contentEncoding != kContentEncodingGZIP &&
+        connection->contentEncoding != kContentEncodingDeflate)
+    {
+        connectionDecodeFailed(connection);
+        return;
+    }
+
     CFIndex length = CFDataGetLength(data);
-    CFIndex halfLength = length / 2;
-    CFMutableDataRef outputData = CFDataCreateMutable(kCFAllocatorDefault, 0);
-    CFDataIncreaseLength(outputData, length + halfLength);
+    if (length == 0) {
+        return;
+    }
 
-    /* Inflate with the connection's own stream: its internal state points back at the z_stream it was
-     * initialised in, so zlib refuses a copy, and a copy would lose the state needed for the next chunk. */
-    z_stream *zStream = connection->zStream;
-    zStream->next_in = (Bytef *)CFDataGetMutableBytePtr((CFMutableDataRef)data);
-    zStream->avail_in = (unsigned int)length;
-    zStream->total_out = 0;
+    // zlib's internal state points back to this exact stream; never copy it.
+    z_stream *stream = connection->zStream;
+    stream->next_in = (Bytef *)CFDataGetBytePtr(data);
+    stream->avail_in = (unsigned int)length;
     for (;;) {
-        if (zStream->total_out >= CFDataGetLength(outputData)) {
-            /* At least one byte: a one-byte chunk has halfLength 0, and inflate() without output space fails. */
-            CFDataIncreaseLength(outputData, halfLength > 0 ? halfLength : 1);
+        if (connection->decoderFinished) {
+            // A gzip representation may contain concatenated members.
+            if (connection->contentEncoding != kContentEncodingGZIP ||
+                inflateReset2(stream, MAX_WBITS + 16) != Z_OK) {
+                connectionDecodeFailed(connection);
+                return;
+            }
+            connection->decoderFinished = false;
         }
 
-        zStream->next_out = (Bytef *)CFDataGetMutableBytePtr(outputData) + zStream->total_out;
-        zStream->avail_out = (unsigned int)(CFDataGetLength(outputData) - zStream->total_out);
+        UInt8 buffer[8192];
+        stream->next_out = buffer;
+        stream->avail_out = sizeof(buffer);
+        unsigned int before = stream->avail_in;
+        int status = inflate(stream, Z_NO_FLUSH);
+        CFIndex produced = sizeof(buffer) - stream->avail_out;
+        if (status != Z_OK && status != Z_STREAM_END && status != Z_BUF_ERROR) {
+            connectionDecodeFailed(connection);
+            return;
+        }
 
-        status = inflate(zStream, Z_BLOCK);
-        if (status == Z_BUF_ERROR && zStream->avail_in == 0) {
-            /* Nothing was left to produce: the previous call filled the buffer exactly. */
-            status = Z_OK;
-            break;
+        if (produced) {
+            CFDataRef output = CFDataCreate(kCFAllocatorDefault, buffer, produced);
+            connectionGotData(connection, output);
+            CFRelease(output);
         }
-        if (status == Z_STREAM_END || status < 0) {
-            break;
-        }
-        /* Done once the chunk is consumed and the output buffer was not filled: otherwise inflate()
-         * may still hold decoded bytes (a long match) that need more output space. */
-        if (zStream->avail_in == 0 && zStream->avail_out != 0) {
-            break;
+
+        if (status == Z_STREAM_END) {
+            connection->decoderFinished = true;
+            if (stream->avail_in == 0) {
+                return;
+            }
+        } else if (stream->avail_in == 0 && stream->avail_out != 0) {
+            return; // Preserve partial headers/trailers for the next chunk.
+        } else if (before == stream->avail_in && produced == 0) {
+            connectionDecodeFailed(connection);
+            return;
         }
     }
-
-    if (status == Z_OK || status == Z_STREAM_END) {
-        CFDataSetLength(outputData, zStream->total_out);
-        connectionGotData(connection, outputData);
-    } else {
-        CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorCannotDecodeRawData, nil);
-        connectionFailed(connection, error);
-        CFRelease(error);
-    }
-
-    CFRelease(outputData);
 }
 
 static void checkTimeoutForActiveConnections() {
@@ -535,7 +611,8 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
 
             UInt32 statusCode = CFHTTPMessageGetResponseStatusCode(message);
 
-            if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307) {
+            if (connection->followsRedirects &&
+                (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307)) {
                 CFStringRef redirect_location = (CFStringRef)CFDictionaryGetValue(CFURLResponseGetHeaderFields(response), CFSTR("Location"));
 
                 //check to make sure there is a link to redirect to and that the link is different from the current
@@ -777,10 +854,13 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
     connection->eventsLock = OS_SPINLOCK_INIT;
     connection->runLoop = NULL;
     connection->handler = (CFURLConnectionHandlerContext){0};
+    connection->sslSettings = NULL;
+    connection->followsRedirects = true;
     connection->createdTime = CFAbsoluteTimeGetCurrent();
     connection->cachingState = kCachingStateNotCaching;
     connection->cachedDataArray = NULL;
     connection->contentEncoding = kContentEncodingUnknown;
+    connection->decoderFinished = false;
     if (connection->createdTime <= 0) {
         connection->createdTime = CFURLREQUEST_MIN_TIMEOUT;
     }
@@ -848,6 +928,7 @@ void CFURLConnectionSetHandler(CFURLConnectionRef conn, const CFURLConnectionHan
 static void connectionSourcePerform(struct _CFURLConnection *connection) {
     ConnectionEvent *event;
     while ((event = dequeueConnectionEvent(connection))) {
+        if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection event connection=%p type=%d\n", connection, event->type);
         switch (event->type) {
             case kConnectionEventGotResponse: {
                 if (connection->handler.response) {
@@ -1030,7 +1111,11 @@ static void updateQueue(void *ctx) {
                 CFRelease(connection->stream);
                 connection->stream = connection->replacementStream;
                 connection->replacementStream = NULL;
+                // The manager owns this slot; cancellation only changes its
+                // flags. openConnection takes queue_lock itself.
+                OSSpinLockUnlock(&queue_lock);
                 openConnection(connection);
+                OSSpinLockLock(&queue_lock);
             }
         }
         if (connection && !connection->valid) {
@@ -1134,6 +1219,9 @@ void CFURLConnectionStart(CFURLConnectionRef conn) {
 
 void CFURLConnectionCancel(CFURLConnectionRef conn) {
     struct _CFURLConnection *connection = (struct _CFURLConnection*)conn;
+    OSSpinLockLock(&queue_lock);
+    connection->cancelled = true;
+    OSSpinLockUnlock(&queue_lock);
     broadcastConnectionState(connection, true);
 }
 
@@ -1187,7 +1275,9 @@ static void connectionRequestDataEvent(CFMutableDataRef buffer, CFDataRef data) 
     CFDataAppendBytes(buffer, CFDataGetBytePtr(data), CFDataGetLength(data));
 }
 
-Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef *data, CFURLResponseRef *response, CFErrorRef *error) {
+Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef *data,
+    CFURLResponseRef *response, CFErrorRef *error) {
+    if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync begin request=%p\n", request);
     CFMutableDataRef buffer = CFDataCreateMutable(kCFAllocatorDefault, 0);
 
     CFURLConnectionContext ctx = {
@@ -1216,10 +1306,12 @@ Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef
     CFURLConnectionScheduleWithRunLoop(connection, rl, _kCFURLConnectionPrivateRunLoopMode);
     CFURLConnectionSetHandler(connection, &handler);
     CFURLConnectionStart(connection);
+    if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync start connection=%p timeout=%f\n", connection, timeout);
     CFTimeInterval later = CFAbsoluteTimeGetCurrent() + timeout;
     SInt32 status = 0;
     do {
         status = CFRunLoopRunInMode(_kCFURLConnectionPrivateRunLoopMode, timeout, true);
+        if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync wake connection=%p status=%d\n", connection, status);
     } while(status != kCFRunLoopRunFinished && status != kCFRunLoopRunStopped &&
             (0 < (timeout = (later - CFAbsoluteTimeGetCurrent()))));
 
@@ -1227,11 +1319,22 @@ Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef
         *data = buffer;
     }
     Boolean success = CFURLConnectionGetResponse(connection, response, error);
+    if (!connection->finished) {
+        CFURLConnectionCancel(connection);
+        unscheduleFromRunLoops(connection);
+        if (error != NULL && *error == NULL) {
+            CFIndex code = timeout <= 0 ? kCFURLErrorTimedOut : kCFURLErrorCancelled;
+            *error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, code, NULL);
+        }
+        success = false;
+    }
     CFRelease(connection);
-    return (0 < timeout) ? success : false;
+    return success;
 }
 
-void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request, void (^handler)(CFURLResponseRef, CFDataRef, CFErrorRef)) {
+void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request,
+    void (^handler)(CFURLResponseRef, CFDataRef, CFErrorRef)) {
+    if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection async request=%p\n", request);
     CFURLRequestRef req = (CFURLRequestRef)CFRetain(request);
     // I have a feeling this is actually upside down; synchronous waits on the async instead of async calling sync
     // but this should be good enough for now...
@@ -1240,6 +1343,7 @@ void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request, void (^hand
         CFDataRef data = NULL;
         CFURLResponseRef response = NULL;
         CFURLConnectionSendSynchronousRequest(req, &data, &response, &error);
+        if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection async done request=%p response=%p error=%p\n", req, response, error);
         if (handler) {
             handler(response, data, error);
         }
@@ -1254,6 +1358,19 @@ void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request, void (^hand
         }
         CFRelease(req);
     });
+}
+
+void _CFURLConnectionSetSSLSettings(CFURLConnectionRef conn, CFDictionaryRef sslSettings) {
+    struct _CFURLConnection *connection = (struct _CFURLConnection *)conn;
+    if (sslSettings)
+        CFRetain(sslSettings);
+    if (connection->sslSettings)
+        CFRelease(connection->sslSettings);
+    connection->sslSettings = sslSettings;
+}
+
+void _CFURLConnectionSetFollowsRedirects(CFURLConnectionRef conn, Boolean followsRedirects) {
+    ((struct _CFURLConnection *)conn)->followsRedirects = followsRedirects;
 }
 
 static int standardizePath(UniChar *base, int baseLength, const UniChar *redirect, int redirectLength)

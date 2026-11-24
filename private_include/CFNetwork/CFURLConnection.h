@@ -53,12 +53,20 @@ typedef struct {
 } CFURLConnectionHandlerContext;
 
 CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestRef request, const CFURLConnectionContext *ctx);
+extern const CFStringRef _kCFURLConnectionPrivateRunLoopMode;
 Boolean CFURLConnectionGetResponse(CFURLConnectionRef connection, CFURLResponseRef *response, CFErrorRef *error);
 void CFURLConnectionSetHandler(CFURLConnectionRef connection, const CFURLConnectionHandlerContext *handlerContext);
 void CFURLConnectionScheduleWithRunLoop(CFURLConnectionRef connection, CFRunLoopRef runLoop, CFStringRef runLoopMode);
 void CFURLConnectionUnscheduleFromRunLoop(CFURLConnectionRef connection, CFRunLoopRef runLoop, CFStringRef runLoopMode);
 Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef *data, CFURLResponseRef *response, CFErrorRef *error);
 void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request, void (^)(CFURLResponseRef, CFDataRef, CFErrorRef));
+// Applied to each HTTPS stream the connection opens. Call before starting it.
+__attribute__((visibility("hidden")))
+void _CFURLConnectionSetSSLSettings(CFURLConnectionRef connection, CFDictionaryRef sslSettings);
+// With false, a redirect response and its body reach the handler like any
+// other response, and the client makes the next request.
+__attribute__((visibility("hidden")))
+void _CFURLConnectionSetFollowsRedirects(CFURLConnectionRef connection, Boolean followsRedirects);
 void CFURLConnectionStart(CFURLConnectionRef connection);
 void CFURLConnectionCancel(CFURLConnectionRef connection);
 
