@@ -319,7 +319,7 @@ static void deliverMetrics(__NSCFURLSession *session, NSURLSessionTask *task, NS
     }];
 }
 
-- (void)_getAllTasksWithCompletionHandler:(void (^)(NSArray *tasks))completionHandler
+- (void)getAllTasksWithCompletionHandler:(void (^)(NSArray *tasks))completionHandler
 {
     NSMutableArray *tasks = [NSMutableArray array];
     [_lock lock];
@@ -332,6 +332,11 @@ static void deliverMetrics(__NSCFURLSession *session, NSURLSessionTask *task, NS
     [self _addDelegateBlock:^{
         completionHandler(tasks);
     }];
+}
+
+- (void)_getAllTasksWithCompletionHandler:(void (^)(NSArray *tasks))completionHandler
+{
+    [self getAllTasksWithCompletionHandler:completionHandler];
 }
 
 // Runs the completion handler of flush and reset. Observed on macOS 26.7.3 and 10.14.4 (black-box probe,

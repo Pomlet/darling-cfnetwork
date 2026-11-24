@@ -447,6 +447,26 @@ static void testInvalidation(void)
     expect(r.error == nil, @"invalidating the shared session has no effect");
 }
 
+// Documented: getAllTasksWithCompletionHandler: hands over every task of the session that has not finished, a
+// task created but not resumed included.
+// https://developer.apple.com/documentation/foundation/urlsession/getalltasks(completionhandler:)
+static void testGetAllTasks(void)
+{
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]];
+    NSURLSessionDataTask *task = [session dataTaskWithURL:url(@"/text")];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSArray *tasks = nil;
+    [session getAllTasksWithCompletionHandler:^(NSArray *all) {
+        tasks = [all copy];
+        dispatch_semaphore_signal(done);
+    }];
+    expect(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0,
+           @"getAllTasksWithCompletionHandler: calls its handler");
+    expect([tasks count] == 1 && [tasks firstObject] == task, @"getAllTasksWithCompletionHandler: lists the unresumed task");
+    [task cancel];
+    [session invalidateAndCancel];
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool
@@ -469,6 +489,7 @@ int main(int argc, char **argv)
         testSuspend();
         testDelegate();
         testInvalidation();
+        testGetAllTasks();
     }
     if (failures == 0)
         NSLog(@"PASS: urlsession-data-task");
