@@ -179,6 +179,7 @@ static CONST_STRING_DECL(_kCFStreamPropertyWriteCancel, "_kCFStreamPropertyWrite
 #if defined(__MACH__) || defined(APPORTABLE)
 extern const CFStringRef kCFStreamPropertyAutoErrorOnSystemChange;
 CONST_STRING_DECL(kCFStreamPropertySocketSSLContext, "kCFStreamPropertySocketSSLContext")
+CONST_STRING_DECL(kCFStreamPropertySSLContext, "kCFStreamPropertySocketSSLContext")
 CONST_STRING_DECL(_kCFStreamPropertySocketSecurityAuthenticatesServerCertificate, "_kCFStreamPropertySocketSecurityAuthenticatesServerCertificate")
 #else
 /* On Mach these live in CF for historical reasons, even though they are declared in CFNetwork */
@@ -2869,8 +2870,12 @@ _CFSocketSend(CFSocketRef s, const UInt8* buffer, CFIndex length, CFStreamError*
 	}
 	
 	else {		
-		/* Try to read some bytes off the socket. */
+		/* Report a closed peer through the stream error instead of SIGPIPE. */
+#ifdef MSG_NOSIGNAL
+		result = send(CFSocketGetNative(s), buffer, length, MSG_NOSIGNAL);
+#else
 		result = write(CFSocketGetNative(s), buffer, length);
+#endif
 		
 		/* If recv returned an error, get the error and make sure to return -1. */
 		if (result < 0) {
@@ -6323,6 +6328,45 @@ _SocketStreamSecuritySetContext_NoLock(_CFSocketStreamContext *ctxt, CFDataRef v
 }
 
 
+static Boolean setSessionProtocolRange(SSLContextRef context, CFDictionaryRef settings) {
+    const CFStringRef keys[] = {CFSTR("kCFStreamSSLProtocolVersionMin"), CFSTR("kCFStreamSSLProtocolVersionMax")};
+    SSLProtocol bounds[] = {kSSLProtocolUnknown, kSSLProtocolUnknown};
+    uint16_t versions[] = {0, 0};
+    for (unsigned i = 0; i < 2; ++i) {
+        CFTypeRef value = CFDictionaryGetValue(settings, keys[i]);
+        if (!value)
+            continue;
+        if (CFGetTypeID(value) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(value, kCFNumberIntType, &bounds[i]))
+            return FALSE;
+        versions[i] = SSLProtocolGetVersionCodepoint(bounds[i]);
+        if (!versions[i] || versions[i] >= 0xfe00)
+            return FALSE;
+    }
+    if (versions[0] && versions[1] && versions[0] > versions[1])
+        return FALSE;
+
+    if (versions[0] && SSLSetProtocolVersionMin(context, bounds[0])) {
+        SSLProtocol current;
+        if (SSLGetProtocolVersionMin(context, &current))
+            return FALSE;
+        uint16_t currentVersion = SSLProtocolGetVersionCodepoint(current);
+        if (!currentVersion || currentVersion >= 0xfe00 || currentVersion < versions[0])
+            return FALSE;
+    }
+    if (versions[1] && SSLSetProtocolVersionMax(context, bounds[1])) {
+        SSLProtocol current;
+        // An older TLS backend can already have a stricter maximum than a
+        // requested newer version. Never relax an unsupported minimum.
+        if (SSLGetProtocolVersionMax(context, &current))
+            return FALSE;
+        uint16_t currentVersion = SSLProtocolGetVersionCodepoint(current);
+        if (!currentVersion || currentVersion >= 0xfe00 || currentVersion > versions[1])
+            return FALSE;
+    }
+    return TRUE;
+}
+
 /* static */ Boolean
 _SocketStreamSecuritySetInfo_NoLock(_CFSocketStreamContext* ctxt, CFDictionaryRef settings) {
 
@@ -6347,13 +6391,9 @@ _SocketStreamSecuritySetInfo_NoLock(_CFSocketStreamContext* ctxt, CFDictionaryRe
 		
 		/* Figure out the correct security level to set and set it. */
         value = CFDictionaryGetValue(settings, kCFStreamSSLLevel);
-        /* Negotiated means the highest version both sides support. SSLSetProtocolVersion(kTLSProtocol1)
-         * sets the maximum to TLS 1.0, which current servers refuse, so offer TLS 1.0 up to TLS 1.2. */
-        if ((!value || CFEqual(value, kCFStreamSocketSecurityLevelNegotiatedSSL)) &&
-            (SSLSetProtocolVersionMin(security, kTLSProtocol1) || SSLSetProtocolVersionMax(security, kTLSProtocol12)))
-            break;
-
-        else if (value) {
+        // Negotiation must retain the context's supported protocol range.
+        // kTLSProtocol1 caps the maximum version at TLS 1.0.
+        if (value && !CFEqual(value, kCFStreamSocketSecurityLevelNegotiatedSSL)) {
                 
             if (CFEqual(value, kCFStreamSocketSecurityLevelNone)) {
                 SSLDisposeContext(security);
@@ -6390,7 +6430,10 @@ _SocketStreamSecuritySetInfo_NoLock(_CFSocketStreamContext* ctxt, CFDictionaryRe
                 break;
         }
 		
-		/* Set all the different properties based upon dictionary settings. */
+        if (!setSessionProtocolRange(security, settings))
+            break;
+
+        /* Set all the different properties based upon dictionary settings. */
         value = CFDictionaryGetValue(settings, kCFStreamSSLAllowsExpiredCertificates);
         if (value && CFEqual(value, kCFBooleanTrue) && SSLSetAllowsExpiredCerts(security, TRUE))
             break;
