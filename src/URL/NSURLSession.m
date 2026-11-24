@@ -8,6 +8,7 @@
 #import <Foundation/NSURLSession.h>
 #import <Foundation/NSHTTPCookieStorage.h>
 #import <Foundation/NSURLCache.h>
+#import <Foundation/NSException.h>
 #import "NSCFURLSession.h"
 #import "CFNSURLConnection.h"
 #import "NSHSTSStorage.h"
@@ -15,6 +16,7 @@
 #import <Foundation/NSException.h>
 #import <Foundation/NSPathUtilities.h>
 #import <Foundation/NSProcessInfo.h>
+#include "SecureTransportPriv.h"
 
 const int64_t NSURLSessionTransferSizeUnknown = -1LL;
 NSString* const NSURLSessionDownloadTaskResumeData = @"NSURLSessionDownloadTaskResumeData";
@@ -268,6 +270,20 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 @dynamic multipathServiceType, shouldUseExtendedBackgroundIdleMode, sharedContainerIdentifier;
 @dynamic TLSMinimumSupportedProtocolVersion, TLSMaximumSupportedProtocolVersion;
 
+// [[NSURLSessionConfiguration alloc] init] makes a usable configuration on
+// macOS, as some apps rely on.
++ (id)alloc
+{
+    return [self allocWithZone:NULL];
+}
+
++ (id)allocWithZone:(NSZone *)zone
+{
+    if (self == [NSURLSessionConfiguration class])
+        return [__NSCFURLSessionConfiguration allocWithZone:zone];
+    return [super allocWithZone:zone];
+}
+
 + (NSURLSessionConfiguration *)defaultSessionConfiguration
 {
     __NSCFURLSessionConfiguration *configuration = [[__NSCFURLSessionConfiguration alloc] init];
@@ -311,8 +327,6 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 @synthesize discretionary = _discretionary;
 @synthesize sessionSendsLaunchEvents = _sessionSendsLaunchEvents;
 @synthesize connectionProxyDictionary = _connectionProxyDictionary;
-@synthesize TLSMinimumSupportedProtocol = _TLSMinimumSupportedProtocol;
-@synthesize TLSMaximumSupportedProtocol = _TLSMaximumSupportedProtocol;
 @synthesize HTTPShouldUsePipelining = _HTTPShouldUsePipelining;
 @synthesize HTTPShouldSetCookies = _HTTPShouldSetCookies;
 @synthesize HTTPCookieAcceptPolicy = _HTTPCookieAcceptPolicy;
@@ -333,6 +347,55 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 @synthesize sharedContainerIdentifier = _sharedContainerIdentifier;
 @synthesize TLSMinimumSupportedProtocolVersion = _TLSMinimumSupportedProtocolVersion;
 @synthesize TLSMaximumSupportedProtocolVersion = _TLSMaximumSupportedProtocolVersion;
+
+static tls_protocol_version_t checkedVersion(tls_protocol_version_t version)
+{
+    if (version != 0 && SSLProtocolFromVersionCodepoint(version) == kSSLProtocolUnknown)
+        [NSException raise:NSInvalidArgumentException format:@"Unsupported TLS protocol version: %u", version];
+    return version;
+}
+
+- (void)setTLSMinimumSupportedProtocolVersion:(tls_protocol_version_t)version
+{
+    _TLSMinimumSupportedProtocolVersion = checkedVersion(version);
+}
+
+- (void)setTLSMaximumSupportedProtocolVersion:(tls_protocol_version_t)version
+{
+    _TLSMaximumSupportedProtocolVersion = checkedVersion(version);
+}
+
+// The SSLProtocol and tls_protocol_version_t properties are two views of one
+// limit, so the transports read either.
+static SSLProtocol protocolForVersion(tls_protocol_version_t version)
+{
+    return version != 0 ? SSLProtocolFromVersionCodepoint(version) : kSSLProtocolUnknown;
+}
+
+static tls_protocol_version_t versionForProtocol(SSLProtocol protocol)
+{
+    return protocol != kSSLProtocolUnknown ? SSLProtocolGetVersionCodepoint(protocol) : 0;
+}
+
+- (SSLProtocol)TLSMinimumSupportedProtocol
+{
+    return protocolForVersion(_TLSMinimumSupportedProtocolVersion);
+}
+
+- (void)setTLSMinimumSupportedProtocol:(SSLProtocol)protocol
+{
+    _TLSMinimumSupportedProtocolVersion = versionForProtocol(protocol);
+}
+
+- (SSLProtocol)TLSMaximumSupportedProtocol
+{
+    return protocolForVersion(_TLSMaximumSupportedProtocolVersion);
+}
+
+- (void)setTLSMaximumSupportedProtocol:(SSLProtocol)protocol
+{
+    _TLSMaximumSupportedProtocolVersion = versionForProtocol(protocol);
+}
 
 - (id)init
 {
@@ -390,8 +453,6 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
     copy->_discretionary = _discretionary;
     copy->_sessionSendsLaunchEvents = _sessionSendsLaunchEvents;
     copy->_connectionProxyDictionary = [_connectionProxyDictionary copy];
-    copy->_TLSMinimumSupportedProtocol = _TLSMinimumSupportedProtocol;
-    copy->_TLSMaximumSupportedProtocol = _TLSMaximumSupportedProtocol;
     copy->_HTTPShouldUsePipelining = _HTTPShouldUsePipelining;
     copy->_HTTPShouldSetCookies = _HTTPShouldSetCookies;
     copy->_HTTPCookieAcceptPolicy = _HTTPCookieAcceptPolicy;

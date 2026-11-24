@@ -3,6 +3,7 @@
 #import <dispatch/dispatch.h>
 
 @class _NSHSTSStorage, NSHTTPCookieStorage, NSURLSessionTaskMetrics, NSOperationQueue, NSString, NSData, NSSet, NSDictionary, NSMutableSet, NSMutableData, NSMutableArray, NSLock, NSHTTPURLResponse;
+@protocol _NSURLSessionTransfer;
 
 // Concrete classes behind the abstract NSURLSession API. Instance variables
 // live in these @interfaces so that the i386 (fragile ABI) build can lay them out.
@@ -18,8 +19,6 @@ __attribute__((visibility("hidden")))
     BOOL _discretionary;
     BOOL _sessionSendsLaunchEvents;
     NSDictionary *_connectionProxyDictionary;
-    SSLProtocol _TLSMinimumSupportedProtocol;
-    SSLProtocol _TLSMaximumSupportedProtocol;
     BOOL _HTTPShouldUsePipelining;
     BOOL _HTTPShouldSetCookies;
     NSHTTPCookieAcceptPolicy _HTTPCookieAcceptPolicy;
@@ -36,8 +35,9 @@ __attribute__((visibility("hidden")))
     NSURLSessionMultipathServiceType _multipathServiceType;
     BOOL _shouldUseExtendedBackgroundIdleMode;
     NSString *_sharedContainerIdentifier;
-    uint16_t _TLSMinimumSupportedProtocolVersion;
-    uint16_t _TLSMaximumSupportedProtocolVersion;
+    // Also back the SSLProtocol properties, which convert.
+    tls_protocol_version_t _TLSMinimumSupportedProtocolVersion;
+    tls_protocol_version_t _TLSMaximumSupportedProtocolVersion;
     // SPI that WebKit sets; kept and copied, but not acted on by Darling's loader.
     int64_t _timingDataOptions;
     NSData *_sourceApplicationAuditTokenData;
@@ -77,6 +77,8 @@ __attribute__((visibility("hidden")))
 
 - (id)initWithConfiguration:(NSURLSessionConfiguration *)configuration delegate:(id <NSURLSessionDelegate>)delegate delegateQueue:(NSOperationQueue *)queue;
 - (void)_markShared;
+// Apple's SPI: the session's unfinished tasks, on the delegate queue.
+- (void)_getAllTasksWithCompletionHandler:(void (^)(NSArray *tasks))completionHandler;
 
 @end
 
@@ -113,7 +115,7 @@ __attribute__((visibility("hidden")))
 @end
 
 @interface __NSCFURLSessionDataTask : NSURLSessionDataTask {
-    // Written under @synchronized(self), or on the transport thread.
+    // Written under @synchronized(self), or on _queue.
     __NSCFURLSession *_session;
     NSUInteger _taskIdentifier;
     NSURLRequest *_originalRequest;
@@ -130,15 +132,13 @@ __attribute__((visibility("hidden")))
     float _priority;
     id <NSURLSessionTaskDelegate> _delegate;
 
-    // Only touched on the transport thread.
+    // Only touched on _queue, which runs the task's transfer events in order.
+    dispatch_queue_t _queue;
     void (^_completionHandler)(NSData *data, NSURLResponse *response, NSError *error);
-    void *_easy;
-    void *_headerList;
-    NSData *_uploadBody;
-    char *_curlErrorBuffer;
-    NSInteger _pendingStatusCode;
-    NSString *_pendingHTTPVersion;
-    NSMutableArray *_pendingHeaderLines;
+    id <_NSURLSessionTransfer> _transfer;
+    NSMutableArray *_heldEvents;
+    dispatch_source_t _timer;
+    CFAbsoluteTime _idleDeadline;
     NSMutableData *_receivedData;
     NSMutableData *_redirectBody;
     NSURLRequest *_redirectRequest;
@@ -150,9 +150,6 @@ __attribute__((visibility("hidden")))
     BOOL _metricsReportedByOwner;
     BOOL _finished;
     BOOL _awaitingDisposition;
-    BOOL _writePaused;
-    BOOL _transferDoneWhileAwaiting;
-    int _doneCode;
     void (^_bodyObserver)(int64_t received, int64_t expected);
     _NSURLSessionTaskSettings *_settings;
 }

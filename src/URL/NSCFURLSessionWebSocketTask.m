@@ -689,9 +689,12 @@ LOCKED_GETTER(NSURLSessionWebSocketCloseCode, closeCode, _closeCode)
         return;
     }
     _NSURLSessionGetCookieHeader(cookieStorage, self, ^(NSString *header) {
-        [_cookieHeader release];
-        _cookieHeader = [header copy];
-        [self _openConnection];
+        NSString *copied = [header copy];
+        _NSURLSessionCurlPerform(^{
+            [_cookieHeader release];
+            _cookieHeader = copied;
+            [self _openConnection];
+        });
     });
 }
 
