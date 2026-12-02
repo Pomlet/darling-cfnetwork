@@ -240,7 +240,7 @@ CFURLCacheRef CFURLCacheCreate(CFAllocatorRef allocator, size_t memoryCapacity, 
         .equal = &cacheEntryEqual,
         .hash = &cacheEntryHash
     });
-    // a relative or empty path names a directory under the
+    // A relative or empty path names a directory under the
     // default cache location, never one under the working directory.
     CFStringRef resolved = NULL;
     if (path && !CFStringHasPrefix(path, CFSTR("/"))) {
@@ -479,7 +479,7 @@ Boolean _CFURLCacheAddCachedResponseForRequest(CFURLCacheRef cache,
         entry->cachedResponse = (CFCachedURLResponseRef)CFRetain(cachedResponse);
 
         CFCachedURLStoragePolicy policy = CFCachedURLResponseGetStoragePolicy(cachedResponse);
-        // a cache without a directory keeps its entries in memory; its
+        // A cache without a directory keeps its entries in memory; its
         // file names would otherwise resolve against the working directory.
         if (policy == CFURLCacheStorageAllowed && cache->path) {
             if (!createCacheEntryPaths(cache, entry)) {
@@ -1102,7 +1102,7 @@ static Boolean evictCacheEntriesToFitResponse(_CFURLCache* cache,
 }
 
 static void cacheLog(_CFURLCache* cache, CFStringRef format, ...) {
-    // opt-in, as the messages name the cached URLs, which may carry
+    // Opt-in, as the messages name the cached URLs, which may carry
     // credentials, and macOS prints nothing.
     if (cache->disableLog != 0 || !getenv("CFURLCACHE_LOG")) {
         return;
