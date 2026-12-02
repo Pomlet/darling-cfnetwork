@@ -712,7 +712,7 @@ static void *loaderThreadMain(void *unused)
 
 + (void)sendAsynchronousRequest:(NSURLRequest *)request queue:(NSOperationQueue *)queue completionHandler:(void (^)(NSURLResponse*, NSData*, NSError*))handler
 {
-    if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "NSURLConnection async queue=%p\n", queue);
+    if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "NSURLConnection async queue=%p\n", queue);
     if ([request URL] == nil)
     {
         if (handler)
@@ -725,12 +725,12 @@ static void *loaderThreadMain(void *unused)
 
     CFMutableURLRequestRef req = CFURLRequestCreateMutableCopy(kCFAllocatorDefault, [request _CFURLRequest]);
     CFURLConnectionSendAsynchronousRequest(req, ^(CFURLResponseRef response, CFDataRef data, CFErrorRef error) {
-        if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "NSURLConnection scheduling completion queue=%p error=%p\n", queue, error);
+        if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "NSURLConnection scheduling completion queue=%p error=%p\n", queue, error);
         NSURLResponse *resp = [[NSHTTPURLResponse _responseWithCFURLResponse:response] retain];
         NSData *d = [(NSData *)data retain];
         NSError *err = [(NSError *)error retain];
         [queue addOperationWithBlock:^{
-            if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "NSURLConnection running completion queue=%p error=%p\n", queue, err);
+            if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "NSURLConnection running completion queue=%p error=%p\n", queue, err);
             handler(resp, d, err);
             [resp release];
             [d release];

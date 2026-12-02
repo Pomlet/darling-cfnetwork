@@ -969,7 +969,7 @@ void CFURLConnectionSetHandler(CFURLConnectionRef conn, const CFURLConnectionHan
 static void connectionSourcePerform(struct _CFURLConnection *connection) {
     ConnectionEvent *event;
     while ((event = dequeueConnectionEvent(connection))) {
-        if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection event connection=%p type=%d\n", connection, event->type);
+        if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection event connection=%p type=%d\n", connection, event->type);
         switch (event->type) {
             case kConnectionEventGotResponse: {
                 if (connection->handler.response) {
@@ -1320,7 +1320,7 @@ static void connectionRequestDataEvent(CFMutableDataRef buffer, CFDataRef data) 
 
 Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef *data,
     CFURLResponseRef *response, CFErrorRef *error) {
-    if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync begin request=%p\n", request);
+    if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync begin request=%p\n", request);
     CFMutableDataRef buffer = CFDataCreateMutable(kCFAllocatorDefault, 0);
 
     CFURLConnectionContext ctx = {
@@ -1349,12 +1349,12 @@ Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef
     CFURLConnectionScheduleWithRunLoop(connection, rl, _kCFURLConnectionPrivateRunLoopMode);
     CFURLConnectionSetHandler(connection, &handler);
     CFURLConnectionStart(connection);
-    if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync start connection=%p timeout=%f\n", connection, timeout);
+    if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync start connection=%p timeout=%f\n", connection, timeout);
     CFTimeInterval later = CFAbsoluteTimeGetCurrent() + timeout;
     SInt32 status = 0;
     do {
         status = CFRunLoopRunInMode(_kCFURLConnectionPrivateRunLoopMode, timeout, true);
-        if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync wake connection=%p status=%d\n", connection, status);
+        if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync wake connection=%p status=%d\n", connection, status);
     } while(status != kCFRunLoopRunFinished && status != kCFRunLoopRunStopped &&
             (0 < (timeout = (later - CFAbsoluteTimeGetCurrent()))));
 
@@ -1377,7 +1377,7 @@ Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef
 
 void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request,
     void (^handler)(CFURLResponseRef, CFDataRef, CFErrorRef)) {
-    if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection async request=%p\n", request);
+    if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection async request=%p\n", request);
     CFURLRequestRef req = (CFURLRequestRef)CFRetain(request);
     // I have a feeling this is actually upside down; synchronous waits on the async instead of async calling sync
     // but this should be good enough for now...
@@ -1386,7 +1386,7 @@ void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request,
         CFDataRef data = NULL;
         CFURLResponseRef response = NULL;
         CFURLConnectionSendSynchronousRequest(req, &data, &response, &error);
-        if (getenv("ORIEL_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection async done request=%p response=%p error=%p\n", req, response, error);
+        if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection async done request=%p response=%p error=%p\n", req, response, error);
         if (handler) {
             handler(response, data, error);
         }

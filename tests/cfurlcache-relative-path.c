@@ -1,4 +1,4 @@
-// Oriel guest test: a cache created with a relative or empty path
+// Pomlet guest test: a cache created with a relative or empty path
 // keeps its files under $CACHEDIR/NSURLCache, not in the working directory; a
 // cache without a directory keeps the responses it stores in memory.
 #include <CoreFoundation/CoreFoundation.h>
