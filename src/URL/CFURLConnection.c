@@ -33,13 +33,6 @@
 const CFStringRef _kCFURLConnectionPropertyShouldSniff = CFSTR("_kCFURLConnectionPropertyShouldSniff");
 #include "CFRuntimeUtils.h"
 
-#ifndef NDEBUG
-#define CACHE_LOG_ENABLED
-#define CACHE_LOG(format, arguments...) debugLog("CACHE-DBG", format, ##arguments)
-#else
-#define CACHE_LOG(format, arguments...)
-#endif
-
 // https://devforums.apple.com/message/108292#108292
 #define CFURLREQUEST_MIN_TIMEOUT 240.0
 
@@ -969,7 +962,6 @@ void CFURLConnectionSetHandler(CFURLConnectionRef conn, const CFURLConnectionHan
 static void connectionSourcePerform(struct _CFURLConnection *connection) {
     ConnectionEvent *event;
     while ((event = dequeueConnectionEvent(connection))) {
-        if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection event connection=%p type=%d\n", connection, event->type);
         switch (event->type) {
             case kConnectionEventGotResponse: {
                 if (connection->handler.response) {
@@ -1320,7 +1312,6 @@ static void connectionRequestDataEvent(CFMutableDataRef buffer, CFDataRef data) 
 
 Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef *data,
     CFURLResponseRef *response, CFErrorRef *error) {
-    if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync begin request=%p\n", request);
     CFMutableDataRef buffer = CFDataCreateMutable(kCFAllocatorDefault, 0);
 
     CFURLConnectionContext ctx = {
@@ -1349,12 +1340,10 @@ Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef
     CFURLConnectionScheduleWithRunLoop(connection, rl, _kCFURLConnectionPrivateRunLoopMode);
     CFURLConnectionSetHandler(connection, &handler);
     CFURLConnectionStart(connection);
-    if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync start connection=%p timeout=%f\n", connection, timeout);
     CFTimeInterval later = CFAbsoluteTimeGetCurrent() + timeout;
     SInt32 status = 0;
     do {
         status = CFRunLoopRunInMode(_kCFURLConnectionPrivateRunLoopMode, timeout, true);
-        if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection sync wake connection=%p status=%d\n", connection, status);
     } while(status != kCFRunLoopRunFinished && status != kCFRunLoopRunStopped &&
             (0 < (timeout = (later - CFAbsoluteTimeGetCurrent()))));
 
@@ -1377,7 +1366,6 @@ Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef
 
 void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request,
     void (^handler)(CFURLResponseRef, CFDataRef, CFErrorRef)) {
-    if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection async request=%p\n", request);
     CFURLRequestRef req = (CFURLRequestRef)CFRetain(request);
     // I have a feeling this is actually upside down; synchronous waits on the async instead of async calling sync
     // but this should be good enough for now...
@@ -1386,7 +1374,6 @@ void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request,
         CFDataRef data = NULL;
         CFURLResponseRef response = NULL;
         CFURLConnectionSendSynchronousRequest(req, &data, &response, &error);
-        if (getenv("POMLET_TRACE_CFNETWORK")) fprintf(stderr, "CFURLConnection async done request=%p response=%p error=%p\n", req, response, error);
         if (handler) {
             handler(response, data, error);
         }
@@ -1484,43 +1471,12 @@ static void setProxy(CFReadStreamRef stream) {
     }
 }
 
-static void debugLog(const char* tag, CFStringRef format, ...) {
-    va_list arguments;
-    va_start(arguments, format);
-    CFStringRef message = CFStringCreateWithFormatAndArguments(
-        kCFAllocatorDefault,
-        NULL, format, arguments);
-    va_end(arguments);
-
-    CFIndex utf8Length = 1 + CFStringGetMaximumSizeForEncoding(
-        CFStringGetLength(message),
-        kCFStringEncodingUTF8);
-    char utf8[utf8Length];
-    if (CFStringGetCString(message, utf8, utf8Length, kCFStringEncodingUTF8)) {
-        RELEASE_LOG("%s: %s", tag, utf8);
-    }
-    CFRelease(message);
-}
-
 static void startCaching(struct _CFURLConnection *connection) {
     if (connection->cachingState != kCachingStateNotCaching) {
         return;
     }
 
     Boolean cacheable = _CFURLResponseIsCacheableWithRequest(connection->response, connection->request);
-#ifdef CACHE_LOG_ENABLED
-    {
-        CFTypeRef cacheControl = NULL;
-        CFDictionaryRef responseHeaders = CFURLResponseGetHeaderFields(connection->response);
-        if (responseHeaders) {
-            cacheControl = CFDictionaryGetValue(responseHeaders, CFSTR("Cache-Control"));
-        }
-        CACHE_LOG(CFSTR("%s request to '%@', Cache-Control is '%@'"),
-            (cacheable ? "CACHING" : "not caching"),
-            CFURLRequestGetURL(connection->request),
-            cacheControl);
-    }
-#endif
     if (!cacheable) {
         return;
     }
@@ -1562,10 +1518,6 @@ static void cacheData(struct _CFURLConnection *connection, CFDataRef data) {
     }
 
     if (cachedDataSize > maxCachedDataSize) {
-        CACHE_LOG(CFSTR("STOPPING caching request to '%@' because it exceeded maximum size (%zu > %zu)"),
-            CFURLRequestGetURL(connection->request),
-            cachedDataSize,
-            maxCachedDataSize);
         // Stop caching
         connection->cachingState = kCachingStateNotCaching;
         CFArrayRemoveAllValues(connection->cachedDataArray);
@@ -1646,8 +1598,6 @@ static Boolean replayCached(struct _CFURLConnection *connection) {
         }
 #endif
         if (responseSource != kCFURLResponseSourceCache) {
-            CACHE_LOG(CFSTR("not replaying EXPIRED response for '%@'"),
-                CFURLRequestGetURL(connection->request));
             break;
         }
 
@@ -1655,9 +1605,6 @@ static Boolean replayCached(struct _CFURLConnection *connection) {
             break;
         }
 
-        CACHE_LOG(CFSTR("REPLAYING cached response for '%@', data size: %zd bytes"),
-            CFURLRequestGetURL(connection->request),
-            CFCachedURLResponseGetDataSize(cachedResponse));
 
         connection->cachingState = kCachingStateReplayingCached;
 
