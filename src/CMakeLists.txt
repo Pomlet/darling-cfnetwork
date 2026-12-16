@@ -48,6 +48,7 @@ set(cfnetwork_sources
 	# JavaScriptGlue.c
 	CFProxySupport.c
 	URL/CFURLConnection.c
+	URL/CFURLLoadErrors.c
 	URL/CFURLProtectionSpace.c
 	URL/CFCachedURLResponse.c
 	URL/CFURLCache.c

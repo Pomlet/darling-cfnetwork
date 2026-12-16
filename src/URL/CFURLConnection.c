@@ -6,6 +6,7 @@
 //
 
 #include "CFURLConnection.h"
+#include "CFURLLoadErrors.h"
 #include "CFURLStorageSessionInternal.h"
 #include "CFURLResponseInternal.h"
 #include <CFNetwork/CFSocketStream.h>
@@ -824,10 +825,12 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
             break;
         }
         case kCFStreamEventErrorOccurred: {
-            CFErrorRef error = CFReadStreamCopyError(stream);
+            CFErrorRef streamError = CFReadStreamCopyError(stream);
+            CFErrorRef error = _CFURLLoadErrorCreateForStreamError(streamError);
             connectionFailed(connection, error);
-            if (error) {
-                CFRelease(error);
+            CFRelease(error);
+            if (streamError) {
+                CFRelease(streamError);
             }
             break;
         }

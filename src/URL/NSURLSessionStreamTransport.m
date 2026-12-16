@@ -8,6 +8,7 @@
 //
 
 #import "NSURLSessionTransport.h"
+#import "CFURLLoadErrors.h"
 #import "NSCFURLSession.h"
 #import "NSURLRequestInternal.h"
 #import "NSURLResponseInternal.h"
@@ -24,7 +25,6 @@
 #import <Foundation/NSURLSession.h>
 #import <Foundation/NSValue.h>
 #include <dispatch/dispatch.h>
-#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,64 +94,9 @@ static NSDictionary *sslSettingsForConfiguration(NSURLSessionConfiguration *conf
     return settings.count ? settings : nil;
 }
 
-static NSInteger codeForPOSIXError(NSInteger code)
-{
-    switch (code)
-    {
-        case ECONNREFUSED:
-        case EHOSTUNREACH:
-        case ENETUNREACH:
-        case EADDRNOTAVAIL:
-            return NSURLErrorCannotConnectToHost;
-        case ETIMEDOUT:
-            return NSURLErrorTimedOut;
-        case ECONNRESET:
-        case EPIPE:
-        case ENOTCONN:
-            return NSURLErrorNetworkConnectionLost;
-        case ENETDOWN:
-            return NSURLErrorNotConnectedToInternet;
-        default:
-            return NSURLErrorUnknown;
-    }
-}
-
-static NSInteger codeForSSLError(NSInteger code)
-{
-    switch (code)
-    {
-        case errSSLXCertChainInvalid:
-        case errSSLUnknownRootCert:
-        case errSSLNoRootCert:
-        case errSSLHostNameMismatch:
-            return NSURLErrorServerCertificateUntrusted;
-        case errSSLCertExpired:
-            return NSURLErrorServerCertificateHasBadDate;
-        case errSSLCertNotYetValid:
-            return NSURLErrorServerCertificateNotYetValid;
-        default:
-            return code <= -9800 && code > -9900 ? NSURLErrorSecureConnectionFailed : NSURLErrorUnknown;
-    }
-}
-
-// The CF stream stack reports socket, resolver and TLS failures in their own
-// domains; tasks report NSURLErrorDomain with the cause underneath.
 static NSError *sessionError(NSError *error)
 {
-    NSString *domain = [error domain];
-    if ([domain isEqualToString:NSURLErrorDomain])
-        return error;
-
-    NSInteger code = NSURLErrorUnknown;
-    if ([domain isEqualToString:@"POSIX"] || [domain isEqualToString:NSPOSIXErrorDomain])
-        code = codeForPOSIXError([error code]);
-    else if ([domain isEqualToString:@"NetDB"])
-        code = NSURLErrorCannotFindHost;
-    else if ([domain isEqualToString:(NSString *)kCFErrorDomainCFNetwork] && ([error code] == kCFHostErrorHostNotFound || [error code] == kCFHostErrorUnknown))
-        code = NSURLErrorCannotFindHost;
-    else if ([domain isEqualToString:@"SSL"] || [domain isEqualToString:@"MacOSStatus"] || [domain isEqualToString:NSOSStatusErrorDomain])
-        code = codeForSSLError([error code]);
-    return [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:@{ NSUnderlyingErrorKey: error }];
+    return [(NSError *)_CFURLLoadErrorCreateForStreamError((CFErrorRef)error) autorelease];
 }
 
 __attribute__((visibility("hidden")))
