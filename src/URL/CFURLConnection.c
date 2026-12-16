@@ -59,6 +59,7 @@ static CFURLConnectionRef activeConnections[NUM_QUEUES] = { NULL };
 static cfurlconnection_runloop_info s_runLoopInfo;
 static CFMutableArrayRef enqueuedConnections = NULL;
 static CFRunLoopRef managerLoop = NULL;
+static int s_managerStarted;
 static int s_managerLoopWokeUp;
 
 static void *CFURLConnectionManager(void *ctx);
@@ -1072,13 +1073,16 @@ static void enqueueConnection(CFURLConnectionRef connection) {
         enqueuedConnections = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
     }
 
-    if (managerSource == NULL) {
+    // The wait releases managerLock before the manager thread sets managerSource, so another
+    // connection may get here first; it must not start a second manager thread.
+    if (!s_managerStarted) {
+        s_managerStarted = 1;
         pthread_t t;
         pthread_create(&t, NULL, &CFURLConnectionManager, NULL);
+    }
 
-        while (!s_managerLoopWokeUp) {
-            pthread_cond_wait(&managerCondition, &managerLock);
-        }
+    while (!s_managerLoopWokeUp) {
+        pthread_cond_wait(&managerCondition, &managerLock);
     }
 
     Boolean needSchedule = true;
