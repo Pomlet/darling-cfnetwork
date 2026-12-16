@@ -212,8 +212,14 @@ static NSArray *httpResponseClasses(void)
     {
         return nil;
     }
-    
-    return [[[self alloc] _initWithCFURLResponse:response] autorelease];
+
+    // A response that did not come over HTTP, such as a file load's, is a plain NSURLResponse.
+    Class responseClass = self;
+    if (self == [NSHTTPURLResponse class] && !CFURLResponseIsHTTPResponse(response))
+    {
+        responseClass = [NSURLResponse class];
+    }
+    return [[[responseClass alloc] _initWithCFURLResponse:response] autorelease];
 }
 
 - (id)init

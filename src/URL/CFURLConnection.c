@@ -27,6 +27,11 @@
 #include "CFRuntime.h"
 #include <zlib.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include <limits.h>
+#include <strings.h>
+#include <unistd.h>
 #include "CFHTTPCookieStorage.h"
 
 // A connection property: a CFBoolean, whether the loader may sniff the MIME
@@ -155,6 +160,8 @@ struct _CFURLConnection {
     CFIndex redirectCycleCount;
     CFReadStreamRef stream;
     CFReadStreamRef replacementStream;
+    Boolean fileURL;
+    int64_t fileLength;
     CFURLResponseRef response;
     CFErrorRef error;
     ContentEncoding contentEncoding;
@@ -328,6 +335,71 @@ static Boolean noopCredentialStorage(const void *info) {
     return true;
 }
 
+static Boolean isFileURL(CFURLRef url) {
+    CFStringRef scheme = CFURLCopyScheme(url);
+    Boolean file = scheme && CFStringCompare(scheme, CFSTR("file"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    if (scheme)
+        CFRelease(scheme);
+    return file;
+}
+
+// The MIME type a file load reports, from the file name extension.
+static CFStringRef mimeTypeForFileURL(CFURLRef url) {
+    static const struct { const char *extension, *type; } types[] = {
+        { "html", "text/html" }, { "htm", "text/html" }, { "txt", "text/plain" },
+        { "css", "text/css" }, { "js", "text/javascript" }, { "json", "application/json" },
+        { "xml", "application/xml" }, { "plist", "application/x-plist" }, { "pdf", "application/pdf" },
+        { "png", "image/png" }, { "jpg", "image/jpeg" }, { "jpeg", "image/jpeg" },
+        { "gif", "image/gif" }, { "svg", "image/svg+xml" }, { "webp", "image/webp" },
+        { "ico", "image/vnd.microsoft.icon" }, { "tif", "image/tiff" }, { "tiff", "image/tiff" },
+        { "wav", "audio/wav" }, { "mp3", "audio/mpeg" }, { "aiff", "audio/aiff" },
+        { "mp4", "video/mp4" }, { "zip", "application/zip" }, { "rtf", "text/rtf" },
+    };
+    CFStringRef extension = CFURLCopyPathExtension(url);
+    const char *type = "application/octet-stream";
+    char buffer[16];
+
+    if (extension && CFStringGetCString(extension, buffer, sizeof(buffer), kCFStringEncodingASCII)) {
+        for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+            if (strcasecmp(buffer, types[i].extension) == 0) {
+                type = types[i].type;
+                break;
+            }
+        }
+    }
+    if (extension)
+        CFRelease(extension);
+    return CFStringCreateWithCString(kCFAllocatorDefault, type, kCFStringEncodingASCII);
+}
+
+// Checks the file a file URL names before its stream opens: a missing file, a
+// directory and an unreadable file fail the load with their URL error codes.
+static Boolean checkFile(struct _CFURLConnection *connection) {
+    char path[PATH_MAX];
+    struct stat info;
+    CFIndex code = 0;
+
+    if (!CFURLGetFileSystemRepresentation(CFURLRequestGetURL(connection->request), true, (UInt8 *)path, sizeof(path)))
+        code = kCFURLErrorFileDoesNotExist;
+    else if (stat(path, &info) != 0)
+        code = errno == EACCES ? kCFURLErrorNoPermissionsToReadFile : kCFURLErrorFileDoesNotExist;
+    else if (S_ISDIR(info.st_mode))
+        code = kCFURLErrorFileIsDirectory;
+    else if (access(path, R_OK) != 0)
+        code = kCFURLErrorNoPermissionsToReadFile;
+
+    if (code != 0) {
+        CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, code, NULL);
+        connectionFailed(connection, error);
+        CFRelease(error);
+        return false;
+    }
+    connection->fileLength = info.st_size;
+    return true;
+}
+
+static void startStream(struct _CFURLConnection *connection);
+
 static void openConnection(struct _CFURLConnection * connection) {
     OSSpinLockLock(&queue_lock);
     Boolean cancelled = connection->cancelled;
@@ -336,6 +408,11 @@ static void openConnection(struct _CFURLConnection * connection) {
         return;
     }
     if (replayCached(connection)) {
+        return;
+    }
+    if (connection->fileURL) {
+        if (checkFile(connection))
+            startStream(connection);
         return;
     }
     CFStringRef scheme = CFURLCopyScheme(CFURLRequestGetURL(connection->request));
@@ -365,7 +442,10 @@ static void openConnection(struct _CFURLConnection * connection) {
         CFHTTPMessageSetHeaderFieldValue(connection->message, CFSTR("Cookie"), CFDictionaryGetValue(cookiesHeaderFields, CFSTR("Cookie")));
         CFRelease(cookiesHeaderFields);
     }
+    startStream(connection);
+}
 
+static void startStream(struct _CFURLConnection *connection) {
     OSSpinLockLock(&queue_lock);
     if (connection->cancelled) {
         OSSpinLockUnlock(&queue_lock);
@@ -624,7 +704,14 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
     struct _CFURLConnection *connection = (struct _CFURLConnection *)clientCallBackInfo;
     connection->lastScheduleTime = CFAbsoluteTimeGetCurrent();
 
-    if (connection->response == NULL) {
+    if (connection->response == NULL && connection->fileURL) {
+        CFURLRef url = CFURLRequestGetURL(connection->request);
+        CFStringRef mimeType = mimeTypeForFileURL(url);
+        CFURLResponseRef response = CFURLResponseCreate(kCFAllocatorDefault, url, mimeType, connection->fileLength, NULL);
+        connectionGotResponse(connection, response);
+        CFRelease(response);
+        CFRelease(mimeType);
+    } else if (connection->response == NULL) {
         CFHTTPMessageRef message = (CFHTTPMessageRef)CFReadStreamCopyProperty(stream, kCFStreamPropertyHTTPResponseHeader);
         if (message != NULL && CFHTTPMessageIsHeaderComplete(message)) {
             CFURLRef finalUrl = CFReadStreamCopyProperty(stream, kCFStreamPropertyHTTPFinalURL);
@@ -902,8 +989,13 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
     if (connection->createdTime <= 0) {
         connection->createdTime = CFURLREQUEST_MIN_TIMEOUT;
     }
-    connection->message = CFHTTPMessageCreateRequestFromURLRequest(kCFAllocatorDefault, request);
-    if (connection->message) {
+    connection->fileURL = isFileURL(CFURLRequestGetURL(request));
+    connection->fileLength = 0;
+    connection->message = connection->fileURL ? NULL : CFHTTPMessageCreateRequestFromURLRequest(kCFAllocatorDefault, request);
+    if (connection->fileURL) {
+        connection->stream = CFReadStreamCreateWithFile(kCFAllocatorDefault, CFURLRequestGetURL(request));
+    }
+    else if (connection->message) {
         connection->stream = CFReadStreamCreateForHTTPRequest(kCFAllocatorDefault, connection->message);
     }
     else {
@@ -918,7 +1010,9 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
     kCFStreamEventErrorOccurred |
     kCFStreamEventEndEncountered;
 
-    setProxy(connection->stream);
+    if (!connection->fileURL) {
+        setProxy(connection->stream);
+    }
 
     CFStreamClientContext clientContext = {
         .version = 0,
@@ -1639,8 +1733,9 @@ static Boolean replayCached(struct _CFURLConnection *connection) {
 }
 
 static ContentEncoding parseContentEncoding(CFURLResponseRef response) {
+    // A response that did not come over HTTP, such as a file load's, has no header fields.
     CFDictionaryRef headerFields = CFURLResponseGetHeaderFields(response);
-    CFStringRef value = (CFStringRef)CFDictionaryGetValue(headerFields, CFSTR("Content-Encoding"));
+    CFStringRef value = headerFields ? (CFStringRef)CFDictionaryGetValue(headerFields, CFSTR("Content-Encoding")) : NULL;
 
     if (!value) {
         return kContentEncodingNone;
